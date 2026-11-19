@@ -1,0 +1,7 @@
+category,min_words,max_words,avg_words
+cs,100,470,178.36
+eess,100,446,175.75
+math,100,484,148.45
+physics,100,453,171.84
+q-bio,100,397,188.93
+stat,100,492,176.39
