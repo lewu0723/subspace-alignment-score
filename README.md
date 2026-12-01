@@ -19,270 +19,74 @@ This repository is for the EMNLP 2026 paper: [Subspace Alignment Score: Locating
 - **(b) Subspace Alignment Score (SAS)**. SAS works at the layer level of LLMs, using the projection matrix $`\boldsymbol{P}^l`$ to project weighted value vectors $`\{\bar{m}^l_j\boldsymbol{v}^l_j \mid j=1, 2, \dots, d_{in}\}`$ into the domain subspace $`\mathcal{S}^l`$ to quantify their contributions to the main information flow.
 
 
-## Core Implementation
+## Running the Experiments
 
-Below is the core implementation of our method. *(We will sort out the full code along with usage instructions and release them shortly.)*
+This repository uses **LLaMA3.1-8B** as an example. The three entry scripts correspond to the paper's domain subspace analysis, important parameters localization, and important parameters fine-tuning experiments. For a quick overview of the core implementation, see [Core Implementation](CORE_IMPLEMENTATION.md).
 
-### Helper Functions
-We use the following functions to obtain the activations and parameters required for computing SAS.
+### Setup
 
-```python
-def get_input_mean_hook(layer_i, input_list, mask):
-    def hook(module, input, output):
-        m = mask[0].to(input[0].device)  # shape: (batch_size, seq_len)
-        valid_length = m.sum(dim=1)
-        input_sum = (input[0].detach() * m.unsqueeze(-1)).sum(dim=1)
-        input_mean = input_sum.float() / valid_length.unsqueeze(-1)
-        input_list[layer_i].append(input_mean)
-    return hook
+- **Dependencies**: The code requires the following Python packages: `torch`, `transformers`, `accelerate`, `datasets`, `numpy`, `pandas`, `scikit-learn`, `kneed`, `tqdm`, `matplotlib`, and `seaborn`.
+- **Model**: Place the Hugging Face weights and configuration files for [LLaMA3.1-8B](https://huggingface.co/meta-llama/Llama-3.1-8B) in `../models/Llama-3.1-8B/`, or set `model_path` in the entry scripts and relevant notebooks to your local model directory.
+- **Dataset**: We provide the dataset used in our work in `dataset/split/`, ready for direct use. To prepare the dataset yourself, see the [dataset instruction](dataset/README.md).
 
-def get_output_mean_hook(layer_i, output_list, mask):
-    def hook(module, input, output):
-        m = mask[0].to(output.device)  # shape: (batch_size, seq_len)
-        valid_length = m.sum(dim=1)
-        output_sum = (output.detach() * m.unsqueeze(-1)).sum(dim=1)
-        output_mean = output_sum.float() / valid_length.unsqueeze(-1)
-        output_list[layer_i].append(output_mean)
-    return hook
+### Domain Subspace Analysis
 
-def get_down_proj_matrix(model, layer_i):
-    return model.model.layers[layer_i].mlp.down_proj.weight.detach()
+Run [run_analysis.py](run_analysis.py) to extract residual stream representations and compute mean principal angle similarity (MPAS) across domains and layers:
+
+```bash
+python3 run_analysis.py
 ```
 
-### Domain Subspace Extraction
+| Output path | Contents |
+| --- | --- |
+| `scores/llama/rs_outputs_{subject}_0.pth` and `scores/llama/rs_outputs_{subject}_1.pth` | Per-layer representations for the two halves of each domain dataset. |
+| `results/llama/mpas_domain/similarity_layer_{layer_i}.csv` | Cross-domain similarity at each layer, with zero-based layer indices. |
+| `results/llama/mpas_layer/similarity_{domain}.csv` | Cross-layer similarity for each domain. |
 
-We use the `get_projection_matrix` function to compute the projection matrix, where `X` represents the residual stream activations of a specific layer in the model.
+After the script finishes, run the following two plotting notebooks:
 
-```python
-def get_projection_matrix(X):
-    n_samples, hidden_size = X.shape
-    cov_matrix = (X.T @ X) / n_samples
+| Notebook | Function | Output path |
+| --- | --- | --- |
+| [plot_mpas_domain.ipynb](plot_mpas_domain.ipynb) | Plots cross-domain similarity heatmaps for layers 1, 16, and 32. | `results/llama/mpas_domain.pdf` |
+| [plot_mpas_layer.ipynb](plot_mpas_layer.ipynb) | Plots cross-layer similarity heatmaps for each domain. | `results/llama/mpas_{domain}.pdf` |
 
-    eigvals, eigvecs = torch.linalg.eigh(cov_matrix)
-    eigvals, eigvecs = eigvals.flip(dims=[0]), eigvecs.flip(dims=[1])
+### Important Parameters Localization
 
-    total_var = eigvals.sum()
-    var_ratio = eigvals.cumsum(0) / total_var
-    kneedle = KneeLocator(range(1, hidden_size + 1), var_ratio.cpu().numpy(), curve="concave", direction="increasing")
-    num_components = kneedle.knee
+Run [run_localization.py](run_localization.py) to compute domain projection matrices, compare SAS with baseline methods, and run projection ablation experiments:
 
-    stds = torch.sqrt(eigvals[:num_components])
-    principal_components = eigvecs[:, :num_components]
-
-    return principal_components * stds
+```bash
+python3 run_localization.py
 ```
 
-### Subspace Alignment Score
+| Output path | Contents |
+| --- | --- |
+| `scores/llama/projection_matrix_{subject}.pth` | Per-layer projection matrices for each domain. |
+| `results/llama/prob_eval.csv` and `results/llama/mrr_eval.csv` | Correct-answer probability and mean reciprocal rank (MRR) for the method comparisons. |
+| `results/llama/prob_abl.csv` and `results/llama/mrr_abl.csv` | Corresponding metrics for the ablation experiments. |
 
-We use the following code to compute the SAS for a single sample. Before computing the SAS for a single sample, it is necessary to compute and store the projection matrices for each layer of the model.
+### Important Parameters Fine-Tuning
 
-```python
-def get_projection_matrix_list(dataset, model, tokenizer, batch_size=32):
-    layer_num = model.config.num_hidden_layers
+Run [run_ft.py](run_ft.py) to perform full fine-tuning, domain important parameters fine-tuning (2%-10%), and random parameters fine-tuning (10%) across six domains, and evaluate training and test perplexity (PPL):
 
-    layer_output_list = [[] for _ in range(layer_num)]
-    mask = [None]
-
-    hooks = []
-    for layer_i, layer in enumerate(model.model.layers):
-        hooks.append(layer.register_forward_hook(
-            get_output_mean_hook(layer_i, layer_output_list, mask)
-            ))
-
-    for i in tqdm(range(0, len(dataset), batch_size)):
-        prompts = dataset[i : min(i + batch_size, len(dataset))]
-        inputs = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=2048).to("cuda")
-        mask[0] = inputs.attention_mask
-
-        with torch.no_grad():
-            model(**inputs)
-
-    projection_matrix_list = []
-    for layer_i in range(layer_num):
-        layer_output = torch.cat(layer_output_list[layer_i], dim=0)
-        projection_matrix = get_projection_matrix(layer_output)
-        projection_matrix_list.append(projection_matrix)
-
-    for hook in hooks:
-        hook.remove()
-
-    return projection_matrix_list
-
-def get_sas_seq(prompt, model, tokenizer, projection_matrix_list):
-    layer_num = model.config.num_hidden_layers
-
-    coefficient_scores_list = [[] for _ in range(layer_num)]
-    mask = [None]
-
-    hooks = []
-    for layer_i, layer in enumerate(model.model.layers):
-        hooks.append(layer.mlp.down_proj.register_forward_hook(
-            get_input_mean_hook(layer_i, coefficient_scores_list, mask)
-            ))
-        
-    inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=2048).to("cuda")
-    mask[0] = inputs.attention_mask
-
-    with torch.no_grad():
-        model(**inputs)
-
-    scores_list = []
-    for layer_i in range(layer_num):
-        coefficient_scores = coefficient_scores_list[layer_i][0]
-        value_vectors = get_down_proj_matrix(model, layer_i).float()
-        projection_matrix = projection_matrix_list[layer_i]
-
-        value_vectors_scaled = coefficient_scores * value_vectors
-        value_vectors_projected = projection_matrix.T @ value_vectors_scaled
-        sas = torch.norm(value_vectors_projected, dim=0)
-        
-        scores_list.append(sas.cpu().numpy())
-
-    for hook in hooks:
-        hook.remove()
-
-    return scores_list
+```bash
+python3 run_ft.py
 ```
 
-We use the following functions to efficiently compute the SAS for a domain dataset, requiring only a single forward pass.
+| Output path | Contents |
+| --- | --- |
+| `scores/llama/scores_list_{subject}.pkl` | Per-layer SAS for each domain. |
+| `results/llama/train_results.csv` and `results/llama/test_results.csv` | PPL results for the original model and each fine-tuning strategy. |
+| `results/llama/vram_info/` | GPU memory logs for each fine-tuning run. |
 
-```python
-def get_layer_sas(layer_output, coefficient_mean, value_vectors):
-    projection_matrix = get_projection_matrix(layer_output)
+We do not retain fine-tuned model weights by default. To retain them, uncomment the corresponding code.
 
-    value_vectors_scaled = coefficient_mean * value_vectors
-    value_vectors_projected = projection_matrix.T @ value_vectors_scaled
-    sas = torch.norm(value_vectors_projected, dim=0)
+After fine-tuning, run `cal_gap.ipynb` and `cal_vram.ipynb` to summarize the results. `cal_params.ipynb` only requires the model and can run independently.
 
-    return sas.cpu().numpy()
-
-def get_sas_list(dataset, model, tokenizer, batch_size=32):
-    layer_num = model.config.num_hidden_layers
-
-    layer_output_list = [[] for _ in range(layer_num)]
-    coefficient_scores_list = [[] for _ in range(layer_num)]
-    mask = [None]
-
-    hooks = []
-    for layer_i, layer in enumerate(model.model.layers):
-        hooks.append(layer.mlp.down_proj.register_forward_hook(
-            get_input_mean_hook(layer_i, coefficient_scores_list, mask)
-            ))
-        hooks.append(layer.register_forward_hook(
-            get_output_mean_hook(layer_i, layer_output_list, mask)
-            ))
-
-    for i in tqdm(range(0, len(dataset), batch_size)):
-        prompts = dataset[i : min(i + batch_size, len(dataset))]
-        inputs = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=2048).to("cuda")
-        mask[0] = inputs.attention_mask
-
-        with torch.no_grad():
-            model(**inputs)
-
-    scores_list = []
-    for layer_i in range(layer_num):
-        layer_output = torch.cat(layer_output_list[layer_i], dim=0)
-        coefficient_scores = torch.cat(coefficient_scores_list[layer_i], dim=0)
-        coefficient_mean = torch.mean(coefficient_scores.abs(), dim=0)
-        value_vectors = get_down_proj_matrix(model, layer_i).float()
-        sas = get_layer_sas(layer_output, coefficient_mean, value_vectors)
-        scores_list.append(sas)
-
-    for hook in hooks:
-        hook.remove()
-
-    return scores_list
-```
-
-### Important Parameter Fine-Tuning
-
-We split the FFN layer along intermediate neuron channels, fine-tuning only the weights associated with important parameters while freezing the remainder, thereby conserving GPU memory. The specific implementation of the splitting operation is as follows.
-
-```python
-class SplitMLP(nn.Module):
-    def __init__(self, orig_mlp, train_idx, freeze_idx):
-        super().__init__()
-        data_type = orig_mlp.gate_proj.weight.dtype
-
-        self.act_fn = orig_mlp.act_fn
-        self.hidden_size = orig_mlp.hidden_size
-        self.intermediate_size = orig_mlp.intermediate_size
-        self._orig_class = orig_mlp.__class__
-
-        train_idx = torch.tensor(train_idx)
-        freeze_idx = torch.tensor(freeze_idx)
-        self.register_buffer("freeze_idx", freeze_idx)
-        self.register_buffer("train_idx", train_idx)
-
-        self.gate_proj_train = nn.Linear(self.hidden_size, len(train_idx), bias=False, dtype=data_type)
-        self.up_proj_train   = nn.Linear(self.hidden_size, len(train_idx), bias=False, dtype=data_type)
-        self.down_proj_train = nn.Linear(len(train_idx), self.hidden_size, bias=False, dtype=data_type)
-
-        self.gate_proj_freeze = nn.Linear(self.hidden_size, len(freeze_idx), bias=False, dtype=data_type)
-        self.up_proj_freeze   = nn.Linear(self.hidden_size, len(freeze_idx), bias=False, dtype=data_type)
-        self.down_proj_freeze = nn.Linear(len(freeze_idx), self.hidden_size, bias=False, dtype=data_type)
-
-        for p in self.gate_proj_freeze.parameters():
-            p.requires_grad = False
-        for p in self.up_proj_freeze.parameters():
-            p.requires_grad = False
-        for p in self.down_proj_freeze.parameters():
-            p.requires_grad = False
-
-        self._load_from_original(orig_mlp)
-
-    def _load_from_original(self, orig):
-        W_gate = orig.gate_proj.weight.detach()
-        W_up = orig.up_proj.weight.detach()
-        W_down = orig.down_proj.weight.detach()
-
-        self.gate_proj_train.weight.data.copy_(W_gate[self.train_idx])
-        self.gate_proj_freeze.weight.data.copy_(W_gate[self.freeze_idx])
-
-        self.up_proj_train.weight.data.copy_(W_up[self.train_idx])
-        self.up_proj_freeze.weight.data.copy_(W_up[self.freeze_idx])
-
-        self.down_proj_train.weight.data.copy_(W_down[:, self.train_idx])
-        self.down_proj_freeze.weight.data.copy_(W_down[:, self.freeze_idx])
-
-    def forward(self, x):
-        output_train = self.down_proj_train(self.act_fn(self.gate_proj_train(x)) * self.up_proj_train(x))
-        output_freeze = self.down_proj_freeze(self.act_fn(self.gate_proj_freeze(x)) * self.up_proj_freeze(x))
-        return output_train + output_freeze
-
-def split_mlp(model, train_idx_list, freeze_idx_list):
-    for i, layer in enumerate(model.model.layers):
-        layer.mlp = SplitMLP(layer.mlp, train_idx_list[i], freeze_idx_list[i]).to("cuda")
-```
-
-After fine-tuning, we use the following code to merge the FFN layers back, restoring the original model structure.
-
-```python
-def merge_one_mlp(layer, split_mlp, config):
-    orig_class = split_mlp._orig_class
-    data_type = split_mlp.gate_proj_train.weight.dtype
-    new_mlp = orig_class(config).to(data_type).to("cuda")
-
-    train_idx = split_mlp.train_idx
-    freeze_idx = split_mlp.freeze_idx
-
-    with torch.no_grad():
-        new_mlp.gate_proj.weight.index_copy_(0, train_idx, split_mlp.gate_proj_train.weight)
-        new_mlp.gate_proj.weight.index_copy_(0, freeze_idx, split_mlp.gate_proj_freeze.weight)
-
-        new_mlp.up_proj.weight.index_copy_(0, train_idx, split_mlp.up_proj_train.weight)
-        new_mlp.up_proj.weight.index_copy_(0, freeze_idx, split_mlp.up_proj_freeze.weight)
-
-        new_mlp.down_proj.weight.index_copy_(1, train_idx, split_mlp.down_proj_train.weight)
-        new_mlp.down_proj.weight.index_copy_(1, freeze_idx, split_mlp.down_proj_freeze.weight)
-
-    layer.mlp = new_mlp
-
-def merge_mlp(model):
-    for layer in model.model.layers:
-        merge_one_mlp(layer, layer.mlp, model.config)
-```
+| Notebook | Function | Output |
+| --- | --- | --- |
+| [cal_gap.ipynb](cal_gap.ipynb) | Computes Test/Train Gap. | `results/llama/gap_results.csv` |
+| [cal_vram.ipynb](cal_vram.ipynb) | Summarizes peak GPU memory usage and its average across domains for each fine-tuning strategy. | `results/llama/vram_peak_info.csv` |
+| [cal_params.ipynb](cal_params.ipynb) | Computes the trainable ratio at each channel-selection ratio. | Printed in the notebook; no separate file is saved. |
 
 ## Citation
 
